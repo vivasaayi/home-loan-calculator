@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+const INVESTMENT_GOAL_DOWN_PAYMENT_PERCENT: f64 = 20.0;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ComparisonRequest {
@@ -7,6 +9,8 @@ struct ComparisonRequest {
   lenders: Vec<LenderInput>,
   #[serde(default)]
   extra_payments: Vec<f64>,
+  #[serde(default)]
+  interest_rates: Vec<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -16,7 +20,6 @@ struct Assumptions {
   down_payment: f64,
   loan_term_years: u32,
   pmi_annual_rate: f64,
-  target_down_payment_percent: f64,
   property_tax_annual: f64,
   homeowners_insurance_annual: f64,
   hoa_monthly: f64,
@@ -39,6 +42,15 @@ struct ComparisonResponse {
   lenders: Vec<LenderInput>,
   rows: Vec<ComparisonRow>,
   charts: Vec<LenderChart>,
+  rate_sensitivity: Vec<RateSensitivityPoint>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RateSensitivityPoint {
+  annual_rate: f64,
+  monthly_principal_interest: f64,
+  total_interest: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -144,13 +156,14 @@ fn calculate_comparison(request: ComparisonRequest) -> Result<ComparisonResponse
   let lender_count = lenders.len();
   let loan_amount = (assumptions.purchase_price - assumptions.down_payment).max(0.0);
   let upfront_stock_investment = (
-    assumptions.purchase_price * assumptions.target_down_payment_percent / 100.0
+    assumptions.purchase_price * INVESTMENT_GOAL_DOWN_PAYMENT_PERCENT / 100.0
       - assumptions.down_payment
   )
   .max(0.0);
   let monthly_tax = assumptions.property_tax_annual / 12.0;
   let monthly_insurance = assumptions.homeowners_insurance_annual / 12.0;
   let months = assumptions.loan_term_years as usize * 12;
+  let interest_rates = sanitize_interest_rates(request.interest_rates);
 
   let metrics = lenders
     .iter()
@@ -168,6 +181,24 @@ fn calculate_comparison(request: ComparisonRequest) -> Result<ComparisonResponse
   let extra_payments = sanitize_extra_payments(request.extra_payments);
   let scenario_payments = std::iter::once(0.0)
     .chain(extra_payments.iter().copied())
+    .collect::<Vec<_>>();
+  let rate_sensitivity = interest_rates
+    .iter()
+    .map(|annual_rate| {
+      let rate_metrics = calculate_lender_metrics(
+        loan_amount,
+        assumptions.purchase_price,
+        assumptions.pmi_annual_rate,
+        *annual_rate,
+        months,
+      );
+
+      RateSensitivityPoint {
+        annual_rate: *annual_rate,
+        monthly_principal_interest: rate_metrics.monthly_principal_interest,
+        total_interest: rate_metrics.total_interest,
+      }
+    })
     .collect::<Vec<_>>();
 
   let charts = lenders
@@ -403,6 +434,7 @@ fn calculate_comparison(request: ComparisonRequest) -> Result<ComparisonResponse
     lenders,
     rows,
     charts,
+    rate_sensitivity,
   })
 }
 
@@ -412,7 +444,6 @@ fn sanitize_assumptions(assumptions: Assumptions) -> Assumptions {
     down_payment: sanitize_amount(assumptions.down_payment),
     loan_term_years: assumptions.loan_term_years.max(1),
     pmi_annual_rate: sanitize_amount(assumptions.pmi_annual_rate),
-    target_down_payment_percent: sanitize_amount(assumptions.target_down_payment_percent),
     property_tax_annual: sanitize_amount(assumptions.property_tax_annual),
     homeowners_insurance_annual: sanitize_amount(assumptions.homeowners_insurance_annual),
     hoa_monthly: sanitize_amount(assumptions.hoa_monthly),
@@ -433,6 +464,23 @@ fn sanitize_lender(lender: LenderInput) -> LenderInput {
     },
     annual_rate: sanitize_amount(lender.annual_rate),
     estimated_fees: sanitize_amount(lender.estimated_fees),
+  }
+}
+
+fn sanitize_interest_rates(interest_rates: Vec<f64>) -> Vec<f64> {
+  let mut sanitized = interest_rates
+    .into_iter()
+    .map(sanitize_amount)
+    .filter(|rate| *rate > 0.0)
+    .collect::<Vec<_>>();
+
+  sanitized.sort_by(f64::total_cmp);
+  sanitized.dedup_by(|left, right| (*left - *right).abs() < 0.000_1);
+
+  if sanitized.is_empty() {
+    vec![4.0, 5.0, 6.0, 7.0]
+  } else {
+    sanitized
   }
 }
 
@@ -712,7 +760,7 @@ pub fn run() {
 mod tests {
   use super::{
     calculate_investment_projection, calculate_lender_metrics, calculate_payoff_projection,
-    sanitize_extra_payments,
+    sanitize_extra_payments, sanitize_interest_rates,
   };
 
   #[test]
@@ -759,5 +807,11 @@ mod tests {
 
     assert!(investment.final_balance > investment.total_contributed);
     assert!(investment.earnings > 0.0);
+  }
+
+  #[test]
+  fn interest_rates_are_sorted_deduplicated_and_defaulted() {
+    assert_eq!(sanitize_interest_rates(vec![6.5, 5.0, 6.5, -1.0]), vec![5.0, 6.5]);
+    assert_eq!(sanitize_interest_rates(vec![]), vec![4.0, 5.0, 6.0, 7.0]);
   }
 }
